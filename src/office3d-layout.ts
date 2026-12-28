@@ -73,8 +73,8 @@ export const STALL_ROTATION = Math.PI / 2
 export const FLAG: Vec3 = [16.4, 0, 2.6]
 export const floorOf = (position: Vec3 | number): Floor => {
   const y = typeof position === 'number' ? position : position[1]
-  if (y > FLOOR_3_HEIGHT) return 3
-  if (y > FLOOR_HEIGHT) return 2
+  if (y >= FLOOR_3_HEIGHT) return 3
+  if (y >= FLOOR_HEIGHT) return 2
   return 1
 }
 
@@ -360,13 +360,16 @@ export function walkPath3(from: Vec3, to: Vec3, layout: OfficeLayout = DEFAULT_L
       to,
     ]
   }
-  // Handle floor 2 to floor 3 and floor 3 to floor 2
-  const stairs = goingUp ? [...stairs2] : [...stairs2].reverse()
-  const stairFoot = goingUp ? STAIRS_FOOT : STAIRS_HEAD
+  const stairs12: Vec3[] = [[STAIRS.lowX, 0, STAIRS.z], [STAIRS.highX, FLOOR_HEIGHT, STAIRS.z]]
+  const stairs = fromFloor === 1 || toFloor === 1
+    ? (goingUp ? stairs12 : [...stairs12].reverse())
+    : (goingUp ? stairs2 : [...stairs2].reverse())
+  const stairFoot = goingUp ? (fromFloor === 1 ? STAIRS_FOOT : STAIRS_HEAD) : (fromFloor === 2 ? STAIRS_FOOT : STAIRS_HEAD)
+  const stairHead = goingUp ? (toFloor === 2 ? STAIRS_HEAD : STAIRS_HEAD) : (toFloor === 1 ? STAIRS_FOOT : STAIRS_FOOT)
   return [
     ...route(fromFloor, flat(from), stairFoot).map(at(footFloor)),
     ...stairs,
-    ...route(toFloor, goingUp ? STAIRS_HEAD : STAIRS_FOOT, flat(to)).map(at(headFloor)).slice(0, -1),
+    ...route(toFloor, stairHead, flat(to)).map(at(headFloor)).slice(0, -1),
     to,
   ]
 }

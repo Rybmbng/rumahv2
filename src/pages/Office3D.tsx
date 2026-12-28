@@ -1,12 +1,15 @@
-import { Canvas, useFrame, useThree } from '@react-three/fiber'
+import { Canvas, useFrame, useLoader, useThree } from '@react-three/fiber'
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js'
 import { officeStateBadge } from '../office-state.ts'
 import { agentLook } from '../agents.ts'
 import { clampTarget, createLayout, FLOOR_3_HEIGHT, FLOOR_HEIGHT, floorOf, GAME_ROOM, idlePlan, placementFor, walkPath3, type Floor, type OfficeLayout, type Placement, type Vec3 } from '../office3d-layout.ts'
 import { Environment } from '../scene3d/environment.tsx'
-import { RBox, WorkDesk } from '../scene3d/props.tsx'
+import { screenKindFor } from '../scene3d/textures.ts'
+import { WorkDesk } from '../scene3d/props.tsx'
 import { TvOverlay3D } from '../TvOverlay3D.tsx'
 import type { OfficeStation } from '../types.ts'
 
@@ -25,16 +28,68 @@ function outdoors(x: number, z: number, layout: OfficeLayout): boolean {
 function Character({ station, placement, layout, floor, onSelect, anchor }: { station: OfficeStation; placement: Placement; layout: OfficeLayout; floor: Floor; onSelect: (station: OfficeStation, trigger: HTMLElement | null) => void; anchor: (object: THREE.Object3D | null) => void }) {
   const root = useRef<THREE.Group>(null)
   const body = useRef<THREE.Group>(null)
-  const leftLeg = useRef<THREE.Mesh>(null)
-  const rightLeg = useRef<THREE.Mesh>(null)
-  const leftArm = useRef<THREE.Mesh>(null)
-  const rightArm = useRef<THREE.Mesh>(null)
-  const colors = agentLook(station.id)
+  const gltf = useLoader(GLTFLoader, '/assets/model/Thanh.glb')
+  const colors = useMemo(() => agentLook(station.id), [station.id])
+  const scene = useMemo(() => {
+    const clone = SkeletonUtils.clone(gltf.scene) as THREE.Group
+    clone.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return
+      object.material = Array.isArray(object.material)
+        ? object.material.map((material) => material.clone())
+        : object.material.clone()
+    })
+    return clone
+  }, [gltf])
+  const bones = useRef<Record<string, THREE.Bone>>({})
+  const bindPose = useRef<Record<string, { x: number; y: number; z: number }>>({})
+  useEffect(() => {
+    const map: Record<string, THREE.Bone> = {}
+    const bind: Record<string, { x: number; y: number; z: number }> = {}
+    scene.traverse((o) => {
+      if ('isBone' in o && (o as { isBone?: boolean }).isBone) {
+        const bone = o as THREE.Bone
+        map[o.name] = bone
+        bind[o.name] = { x: bone.rotation.x, y: bone.rotation.y, z: bone.rotation.z }
+      }
+    })
+    // Ready Player Me ships an A-pose (arms spread). Correct to a natural
+    // arms-at-sides rest pose so the default stance is not "membentang".
+    const leftArm = map['LeftArm']
+    const rightArm = map['RightArm']
+    if (leftArm) { leftArm.rotation.x += 0.35; leftArm.rotation.z -= 0.45 }
+    if (rightArm) { rightArm.rotation.x += 0.35; rightArm.rotation.z += 0.45 }
+    if (leftArm) bind['LeftArm'] = { x: leftArm.rotation.x, y: leftArm.rotation.y, z: leftArm.rotation.z }
+    if (rightArm) bind['RightArm'] = { x: rightArm.rotation.x, y: rightArm.rotation.y, z: rightArm.rotation.z }
+    bones.current = map
+    bindPose.current = bind
+    scene.traverse((o) => {
+      if (!(o instanceof THREE.Mesh)) return
+      o.castShadow = true
+      o.receiveShadow = true
+      const material = Array.isArray(o.material) ? o.material : [o.material]
+      const color = o.name.includes('Outfit_Top') ? colors.shirt
+        : o.name.includes('Outfit_Bottom') || o.name.includes('Footwear') ? colors.pants
+          : o.name.includes('Hair') ? colors.hair
+            : o.name.includes('Head') || o.name.includes('Body') || o.name.includes('Skin') ? colors.skin
+              : undefined
+      if (color) material.forEach((part) => { if ('color' in part) (part as THREE.MeshStandardMaterial).color.set(color) })
+    })
+    if (station.state === 'Offline') {
+      scene.traverse((o) => {
+        if ('isMesh' in o && (o as { isMesh?: boolean }).isMesh) {
+          const mesh = o as THREE.Mesh & { material: THREE.Material | THREE.Material[] }
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+          mats.forEach((m) => {
+            const mat = m as THREE.MeshStandardMaterial
+            if (mat && mat.color) mat.color.set('#7b7f7d')
+          })
+        }
+      })
+    }
+  }, [colors, scene, station.state])
   // Unique seed per agent for varied idle timing
   const idleSeed = useMemo(() => (station.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % 1000) / 1000, [station.id])
-  const offline = station.state === 'Offline'
   const unknown = station.state === 'Unknown'
-  const tint = (color: string) => offline ? '#7b7f7d' : color
   // Only the first placement is applied as a prop; later changes are walked to via the aisle.
   const [start] = useState<Vec3>(() => placement.position)
   const path = useRef<THREE.Vector3[]>([])
@@ -51,19 +106,21 @@ function Character({ station, placement, layout, floor, onSelect, anchor }: { st
     const group = root.current
     if (!group) return
     const time = state.clock.elapsedTime
+    const smooth = 1 - Math.exp(-delta * 8)
     const next = path.current[0]
     let walking = false
     if (next) {
       const toNext = next.clone().sub(group.position)
       const distance = toNext.length()
       if (distance < 0.04) {
+        group.position.copy(next)
         path.current.shift()
       } else {
         walking = true
-        group.position.add(toNext.clone().normalize().multiplyScalar(Math.min(distance, delta * 2.6)))
+        group.position.addScaledVector(toNext, Math.min(1, delta * 2.6 / distance))
         if (Math.hypot(toNext.x, toNext.z) > 0.01) {
           const heading = Math.atan2(toNext.x, toNext.z)
-          group.rotation.y += Math.atan2(Math.sin(heading - group.rotation.y), Math.cos(heading - group.rotation.y)) * 0.25
+          group.rotation.y += Math.atan2(Math.sin(heading - group.rotation.y), Math.cos(heading - group.rotation.y)) * smooth
         }
       }
     }
@@ -75,7 +132,7 @@ function Character({ station, placement, layout, floor, onSelect, anchor }: { st
       : floor === 2 ? onFloor2 || outdoors(group.position.x, group.position.z, layout)
       : onFloor3 || outdoors(group.position.x, group.position.z, layout)
     group.visible = show
-    if (!walking) group.rotation.y += Math.atan2(Math.sin(placement.facing - group.rotation.y), Math.cos(placement.facing - group.rotation.y)) * 0.12
+    if (!walking) group.rotation.y += Math.atan2(Math.sin(placement.facing - group.rotation.y), Math.cos(placement.facing - group.rotation.y)) * smooth
     const swing = walking ? Math.sin(time * 10) * 0.6 : 0
     const arrived = !walking && path.current.length === 0
     const lying = arrived && placement.pose === 'lie'
@@ -83,76 +140,119 @@ function Character({ station, placement, layout, floor, onSelect, anchor }: { st
     // In bed (or the hammock) the body lines up with it exactly, not wherever the walk left it.
     if (lying) group.rotation.y = placement.facing
     const seated = !walking && (placement.seated || onFloor)
-    if (leftLeg.current && rightLeg.current) {
-      leftLeg.current.rotation.x = lying ? 0 : seated ? -Math.PI / 2.2 : swing
-      rightLeg.current.rotation.x = lying ? 0 : seated ? -Math.PI / 2.2 : -swing
+    const typing = !walking && station.state === 'Working'
+    const talking = !walking && station.state === 'Collaborating'
+    const isIdle = station.state === 'Idle' && !walking && !lying && !seated
+    const b = bones.current
+    const bp = bindPose.current
+    const B = (name: string) => bp[name] ?? { x: 0, y: 0, z: 0 }
+    const leftUpLeg = b['LeftUpLeg']
+    const rightUpLeg = b['RightUpLeg']
+    const leftArmBone = b['LeftArm']
+    const rightArmBone = b['RightArm']
+    const hips = b['Hips']
+    const neck = b['Neck']
+    const spine2 = b['Spine2']
+    if (leftUpLeg && rightUpLeg) {
+      const bL = B('LeftUpLeg'), bR = B('RightUpLeg')
+      const tL = bL.x + (lying ? 0 : seated ? -Math.PI / 2.2 : swing)
+      const tR = bR.x + (lying ? 0 : seated ? -Math.PI / 2.2 : -swing)
+      leftUpLeg.rotation.x += (tL - leftUpLeg.rotation.x) * smooth
+      rightUpLeg.rotation.x += (tR - rightUpLeg.rotation.x) * smooth
     }
-    if (leftArm.current && rightArm.current) {
-      const typing = !walking && (station.state === 'Working' || station.state === 'Reviewing')
-      const talking = !walking && station.state === 'Collaborating'
-      leftArm.current.rotation.x = lying ? 0 : walking ? -swing : typing ? -1.1 + Math.sin(time * 14) * 0.12 : talking ? -0.4 + Math.sin(time * 3) * 0.3 : 0
-      rightArm.current.rotation.x = lying ? 0 : walking ? swing : typing ? -1.1 + Math.cos(time * 14) * 0.12 : 0
+    if (leftArmBone && rightArmBone) {
+      const bLA = B('LeftArm'), bRA = B('RightArm')
+      const LERP = smooth
+      if (isIdle) {
+        const fidgetTime = time + idleSeed * 7
+        const leftFidget = Math.sin(fidgetTime * 2.7) * 0.08 + Math.sin(fidgetTime * 1.1) * 0.03
+        const rightFidget = Math.sin(fidgetTime * 3.3) * 0.07 + Math.cos(fidgetTime * 1.6) * 0.02
+        const txL = bLA.x - 0.2 + leftFidget
+        const txR = bRA.x - 0.2 + rightFidget
+        const tyL = bLA.y + Math.sin(fidgetTime * 0.9 + 0.3) * 0.04
+        const tyR = bRA.y + Math.sin(fidgetTime * 0.9) * 0.04
+        leftArmBone.rotation.x += (txL - leftArmBone.rotation.x) * LERP
+        rightArmBone.rotation.x += (txR - rightArmBone.rotation.x) * LERP
+        leftArmBone.rotation.y += (tyL - leftArmBone.rotation.y) * LERP
+        rightArmBone.rotation.y += (tyR - rightArmBone.rotation.y) * LERP
+        leftArmBone.rotation.z += (bLA.z - leftArmBone.rotation.z) * LERP
+        rightArmBone.rotation.z += (bRA.z - rightArmBone.rotation.z) * LERP
+      } else {
+        const reviewing = !walking && station.state === 'Reviewing'
+        let txL: number, txR: number, tyL: number, tyR: number, tzL: number, tzR: number
+        if (lying) {
+          txL = bLA.x; txR = bRA.x; tyL = bLA.y; tyR = bRA.y; tzL = bLA.z; tzR = bRA.z
+        } else if (walking) {
+          txL = bLA.x - swing; txR = bRA.x + swing; tyL = bLA.y; tyR = bRA.y; tzL = bLA.z; tzR = bRA.z
+        } else if (typing) {
+          txL = bLA.x - 1.1 + Math.sin(time * 14) * 0.12
+          txR = bRA.x - 1.1 + Math.cos(time * 14) * 0.12
+          tyL = bLA.y; tyR = bRA.y; tzL = bLA.z; tzR = bRA.z
+        } else if (reviewing) {
+          txL = bLA.x - 0.6 + Math.sin(time * 0.8) * 0.05
+          txR = bRA.x - 1.3 + Math.sin(time * 1.2) * 0.08
+          tyL = bLA.y + 0.3; tyR = bRA.y - 0.2; tzL = bLA.z; tzR = bRA.z
+        } else if (talking) {
+          txL = bLA.x - 0.4 + Math.sin(time * 3) * 0.3
+          txR = bRA.x + 0.2 + Math.sin(time * 2.5 + 1) * 0.25
+          tyL = bLA.y + Math.sin(time * 1.8) * 0.15
+          tyR = bRA.y - Math.sin(time * 1.8) * 0.15
+          tzL = bLA.z; tzR = bRA.z
+        } else {
+          txL = bLA.x; txR = bRA.x; tyL = bLA.y; tyR = bRA.y; tzL = bLA.z; tzR = bRA.z
+        }
+        leftArmBone.rotation.x += (txL - leftArmBone.rotation.x) * LERP
+        rightArmBone.rotation.x += (txR - rightArmBone.rotation.x) * LERP
+        leftArmBone.rotation.y += (tyL - leftArmBone.rotation.y) * LERP
+        rightArmBone.rotation.y += (tyR - rightArmBone.rotation.y) * LERP
+        leftArmBone.rotation.z += (tzL - leftArmBone.rotation.z) * LERP
+        rightArmBone.rotation.z += (tzR - rightArmBone.rotation.z) * LERP
+      }
+    }
+    if (hips) {
+      const bH = B('Hips')
+      const target = bH.x + (lying ? -Math.PI / 2 : 0)
+      hips.rotation.x += (target - hips.rotation.x) * 0.2
+    }
+    // Head/neck orientation per activity: look at screen when working, gesture when collaborating.
+    if (neck) {
+      const bN = B('Neck')
+      const targetX = bN.x + (station.state === 'Working' || station.state === 'Reviewing' ? 0.25 : station.state === 'Collaborating' ? -0.1 : 0)
+      const targetY = bN.y + (station.state === 'Collaborating' ? Math.sin(time * 1.5) * 0.25 : 0)
+      neck.rotation.x += (targetX - neck.rotation.x) * 0.15
+      neck.rotation.y += (targetY - neck.rotation.y) * 0.15
+    }
+    if (spine2) {
+      const bS = B('Spine2')
+      const targetZ = bS.z + (station.state === 'Collaborating' ? Math.sin(time * 2) * 0.08 : 0)
+      spine2.rotation.z += (targetZ - spine2.rotation.z) * 0.1
     }
     if (body.current) {
-      // Lying down: the body tips back so the head rests towards the pillow (local -z).
-      body.current.rotation.x += ((lying ? -Math.PI / 2 : 0) - body.current.rotation.x) * 0.2
       const talk = station.state === 'Collaborating' && !walking ? Math.abs(Math.sin(time * 5)) * 0.03 : 0
       const breathe = station.state === 'Idle' ? Math.sin(time * (lying ? 1.2 : 2)) * 0.015 : 0
-      // Idle: subtle sway for realism (slight side-to-side, head tilt)
       const idleSway = station.state === 'Idle' && !walking ? Math.sin(time * 1.8 + idleSeed * 3) * 0.008 : 0
       const idleTilt = station.state === 'Idle' && !walking ? Math.sin(time * 2.3 + idleSeed * 2) * 0.006 : 0
       const idleTwist = station.state === 'Idle' && !walking ? Math.sin(time * 3.1 + idleSeed * 5) * 0.004 : 0
-      body.current.position.y = lying ? (placement.height ?? 0.5) + 0.16 + breathe : (onFloor ? -0.5 : seated ? -0.14 : 0) + talk + breathe + idleSway
-      // Apply idle sway to body rotation for natural movement
-      if (station.state === 'Idle' && !walking) {
-        body.current.rotation.y += idleTilt * 0.3
-        body.current.rotation.z += idleTwist * 0.2
-      }
-      // Idle head movement (subtle)
-      if (station.state === 'Idle' && !walking) {
-        group.rotation.z = Math.sin(time * 1.5 + idleSeed * 4) * 0.02
-      }
+      const walkBounce = walking ? Math.abs(Math.sin(time * 10)) * 0.025 : 0
+      body.current.position.y += ((lying ? (placement.height ?? 0.5) + 0.16 : onFloor ? -0.5 : seated ? -0.14 : 0) + talk + breathe + idleSway + walkBounce - body.current.position.y) * smooth
+      body.current.rotation.x += (0 - body.current.rotation.x) * smooth
+      body.current.rotation.y += (idleTilt * 0.3 - body.current.rotation.y) * smooth
+      body.current.rotation.z += ((idleTwist + (walking ? Math.sin(time * 10) * 0.012 : 0)) - body.current.rotation.z) * smooth
+      group.rotation.z += ((station.state === 'Idle' && !walking ? Math.sin(time * 1.5 + idleSeed * 4) * 0.012 : 0) - group.rotation.z) * smooth
     }
-    // Idle arm fidgeting - subtle hand movements
-    if (leftArm.current && rightArm.current) {
-      const isIdle = station.state === 'Idle' && !walking && !lying && !seated
-      const fidgetSeed = idleSeed * 7
-      if (isIdle) {
-        // Fidget: small arm rotations for idle standing
-        const fidgetTime = time + fidgetSeed
-        const leftFidget = Math.sin(fidgetTime * 2.7) * 0.08 + Math.sin(fidgetTime * 1.1) * 0.03
-        const rightFidget = Math.sin(fidgetTime * 3.3) * 0.07 + Math.cos(fidgetTime * 1.6) * 0.02
-        leftArm.current.rotation.x = -0.2 + leftFidget
-        rightArm.current.rotation.x = -0.2 + rightFidget
-        // Subtle shoulder movement
-        leftArm.current.rotation.y = Math.sin(fidgetTime * 0.9 + 0.3) * 0.04
-        rightArm.current.rotation.y = Math.sin(fidgetTime * 0.9) * 0.04
-      }
-    }
+
   })
 
   return <group ref={root} position={start}>
     <group ref={body} onClick={(event) => { event.stopPropagation(); onSelect(station, null) }} onPointerOver={() => { document.body.style.cursor = 'pointer' }} onPointerOut={() => { document.body.style.cursor = '' }}>
-      <mesh ref={leftLeg} position={[-0.11, 0.66, 0]} castShadow geometry={legGeometry}><meshStandardMaterial color={tint(colors.pants)} roughness={0.8}/></mesh>
-      <mesh ref={rightLeg} position={[0.11, 0.66, 0]} castShadow geometry={legGeometry}><meshStandardMaterial color={tint(colors.pants)} roughness={0.8}/></mesh>
-      <RBox position={[0, 0.98, 0]} size={[0.48, 0.58, 0.3]} radius={0.07} color={tint(colors.shirt)} roughness={0.85}/>
-      <mesh ref={leftArm} position={[-0.31, 1.2, 0]} castShadow geometry={armGeometry}><meshStandardMaterial color={tint(colors.shirt)} roughness={0.85}/></mesh>
-      <mesh ref={rightArm} position={[0.31, 1.2, 0]} castShadow geometry={armGeometry}><meshStandardMaterial color={tint(colors.shirt)} roughness={0.85}/></mesh>
-      <RBox position={[0, 1.5, 0]} size={[0.4, 0.4, 0.37]} radius={0.08} color={tint(colors.skin)} roughness={0.7}/>
-      <RBox position={[0, 1.72, -0.02]} size={[0.43, 0.13, 0.41]} radius={0.05} color={tint(colors.hair)} roughness={0.9}/>
-      <RBox position={[0, 1.58, -0.19]} size={[0.43, 0.3, 0.06]} radius={0.03} color={tint(colors.hair)} roughness={0.9}/>
-      <RBox position={[-0.09, 1.52, 0.186]} size={[0.06, 0.07, 0.01]} radius={0.004} color="#17201e" shadow={false}/>
-      <RBox position={[0.09, 1.52, 0.186]} size={[0.06, 0.07, 0.01]} radius={0.004} color="#17201e" shadow={false}/>
-      <RBox position={[0, 1.4, 0.186]} size={[0.12, 0.025, 0.01]} radius={0.004} color="#9a5a44" shadow={false}/>
+      <primitive object={scene} castShadow receiveShadow/>
       {unknown && <mesh position={[0, 0.03, 0]} rotation={[-Math.PI / 2, 0, 0]}><ringGeometry args={[0.45, 0.55, 24]}/><meshBasicMaterial color="#e9c47b" transparent opacity={0.85}/></mesh>}
       <object3D ref={anchor} position={[0, 2.05, 0]}/>
     </group>
   </group>
 }
 
-// Legs and arms pivot at the hip / shoulder: translate the geometry so its top sits at the origin.
-const legGeometry = new THREE.BoxGeometry(0.17, 0.62, 0.2).translate(0, -0.31, 0)
-const armGeometry = new THREE.BoxGeometry(0.12, 0.52, 0.14).translate(0, -0.26, 0)
+
 
 /**
  * Screen-space labels: each frame, project every anchor into the canvas and move its DOM label
@@ -352,6 +452,7 @@ function Lighting({ theme }: { theme: 'dark' | 'light' }) {
     <fog attach="fog" args={[day ? '#bfe0ef' : '#1a2335', 38, 75]}/>
     <hemisphereLight args={[day ? '#fff4e0' : '#7f95bd', day ? '#5d7a4c' : '#1e2620', day ? 1.1 : 0.32]}/>
     <directionalLight position={[10, 16, 9]} intensity={day ? 2.4 : 0.75} color={day ? '#fff1d6' : '#ff9a5a'} castShadow shadow-mapSize={[2048, 2048]} shadow-bias={-0.0004} shadow-camera-left={-16} shadow-camera-right={16} shadow-camera-top={16} shadow-camera-bottom={-16} shadow-camera-far={60}/>
+    <directionalLight position={[-8, 7, -6]} intensity={day ? 0.28 : 0.16} color={day ? '#d7e9ff' : '#a9b9e8'}/>
     <ambientLight intensity={day ? 0.35 : 0.14} color={day ? '#ffffff' : '#8fa4d8'}/>
   </>
 }
@@ -424,7 +525,10 @@ export default function Office3D({ stations, onSelect }: { stations: OfficeStati
     <Canvas shadows dpr={[1, 2]} camera={{ position: [-3, 13, 16], fov: 40, near: 0.5, far: 150 }} gl={{ antialias: true }}>
       <Lighting theme={theme}/>
       <Environment night={theme === 'dark'} layout={layout} floor={floor}/>
-      {floor === 1 && layout.desks.map((position, index) => <WorkDesk key={index} position={position} active={occupiedSeats.has(index + 1)} withChair/>)}
+      {floor === 1 && layout.desks.map((position, index) => {
+        const owner = stations.find((station) => station.seat === index + 1)
+        return <WorkDesk key={index} position={position} active={occupiedSeats.has(index + 1)} kind={owner ? screenKindFor(owner.id, owner.role) : 'general'} withChair/>
+      })}
       {stations.map((station) => <Character key={station.id} station={station} placement={placement(station)} layout={layout} floor={floor} onSelect={onSelect} anchor={register(anchors, `agent-${station.id}`)}/>)}
       <LabelProjector anchors={anchors} labels={labels}/>
       <TVOverlayCapture cameraRef={cameraRef} sizeRef={sizeRef}/>

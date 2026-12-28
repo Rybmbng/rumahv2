@@ -3,7 +3,7 @@ import { useMemo, useRef, type ReactNode } from 'react'
 import * as THREE from 'three'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
 import type { Vec3 } from '../office3d-layout.ts'
-import { arcadeScreen, merahPutih, screenTexture, signTexture } from './textures.ts'
+import { arcadeScreen, merahPutih, screenTexture, signTexture, type ScreenKind } from './textures.ts'
 
 // Low-poly props built from primitives. Rounded edges and PBR materials keep them from
 // looking flat; everything is procedural, so no model files are shipped.
@@ -55,8 +55,8 @@ export function OfficeChair({ position, rotation = 0, color = '#2f3a44' }: { pos
   </Group>
 }
 
-export function WorkDesk({ position, active, withChair = true }: { position: Vec3; active: boolean; withChair?: boolean }) {
-  const screen = useMemo(() => screenTexture(active), [active])
+export function WorkDesk({ position, active, withChair = true, kind = 'general' }: { position: Vec3; active: boolean; withChair?: boolean; kind?: ScreenKind }) {
+  const screen = useMemo(() => screenTexture(active, kind), [active, kind])
   return <Group position={position}>
     <RBox position={[0, 0.74, 0]} size={[1.9, 0.07, 0.95]} radius={0.03} color="#d9c3a0" roughness={0.6}/>
     <RBox position={[-0.9, 0.37, 0]} size={[0.06, 0.72, 0.85]} radius={0.02} color="#e7e2d8"/>

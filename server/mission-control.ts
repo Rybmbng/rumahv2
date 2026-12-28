@@ -928,7 +928,10 @@ export function buildOfficeSnapshot(runtime: RuntimeSnapshot, board: TaskBoardSn
     // are used from the CLI and never run one, so it does not make an agent Offline. Direct
     // evidence of work wins; a Kanban task explains that work when it is running.
     const direct: OfficeState | undefined = overlay ?? (live.state !== 'Unknown' ? (taskWorkState !== 'Unknown' ? taskWorkState : live.state) : undefined)
-    const state: OfficeState = direct ?? (taskWorkState !== 'Unknown' ? taskWorkState : collaboration !== 'Unknown' ? collaboration : freshRuntime && freshBoard ? 'Idle' : 'Unknown')
+    const managedIdleAllowed = agent.profile
+      ? (live.known && freshRuntime && freshBoard)
+      : (live.known && freshActivity && freshRuntime && freshBoard)
+    const state: OfficeState = direct ?? (taskWorkState !== 'Unknown' ? taskWorkState : collaboration !== 'Unknown' ? collaboration : (managedIdleAllowed ? 'Idle' : 'Unknown'))
     const currentTask = board.tasks.availability === 'unavailable' ? 'Not Available' : task?.title ?? 'No attributed task'
     const activityLabel = state === 'Working' && taskWorkState === 'Working' && task ? `Kanban: ${task.title}`
       : state === 'Reviewing' && task ? `Reviewing: ${task.title}`
