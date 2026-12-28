@@ -258,3 +258,4 @@ The Hermes root follows Hermes's own rules (`HERMES_HOME`, default `~/.hermes`);
 # rumah
 # rumahv2
 # rumahv2
+# ruang
